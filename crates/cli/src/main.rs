@@ -490,6 +490,10 @@ struct ReplayArgs {
     #[arg(long, default_value = "default")]
     namespace: String,
 
+    /// Optional Kubernetes pod label selector (e.g. "divergedev.com/environment=mr-123,divergedev.com/role=preview")
+    #[arg(long)]
+    label_selector: Option<String>,
+
     #[arg(long, default_value = "5m")]
     duration: String,
 
@@ -870,13 +874,17 @@ async fn handle_run(
     };
 
     // Create K3d cluster if requested
-    if args.k3d {
+    let k3d_cluster_name = if args.k3d {
         info!("Creating ephemeral K3d cluster...");
         let cluster_name = format!("heisensim-{:04x}", seed & 0xFFFF);
         heisensim_k8s::K3dCluster::create(&cluster_name).await?;
         info!("K3d cluster '{}' created.", cluster_name);
-    }
+        Some(cluster_name)
+    } else {
+        None
+    };
 
+    let run_result: Result<i32> = async {
     // Connect to K8s
     info!("Connecting to Kubernetes cluster...");
     let client = kube::Client::try_default()
@@ -1590,13 +1598,26 @@ async fn handle_run(
         }
     }
 
-    // Cleanup K3d if we created it
-    if args.k3d {
-        let cluster_name = format!("heisensim-{:04x}", seed & 0xFFFF);
+        Ok(exit_code)
+    }
+    .await;
+
+    // Cleanup K3d if we created it (runs on both Ok and Err)
+    if let Some(cluster_name) = k3d_cluster_name {
         info!("Deleting ephemeral K3d cluster '{}'...", cluster_name);
         let cluster = heisensim_k8s::K3dCluster { name: cluster_name };
-        cluster.delete().await?;
+        if let Err(err) = cluster.delete().await {
+            if run_result.is_ok() {
+                return Err(err);
+            }
+            warn!(
+                "Failed to delete ephemeral K3d cluster after error: {}",
+                err
+            );
+        }
     }
+
+    let exit_code = run_result?;
 
     // Soft-fail: override exit code to 0
     if args.soft_fail && exit_code != 0 {
@@ -1640,6 +1661,9 @@ async fn handle_replay(args: ReplayArgs) -> Result<()> {
     println!("Replaying simulation with seed: 0x{:04X}", args.seed);
     println!("Config Summary:");
     println!("  Namespace: {}", args.namespace);
+    if let Some(ref selector) = args.label_selector {
+        println!("  Label Selector: {}", selector);
+    }
     println!("  Duration: {}", args.duration);
 
     info!("Running replay mode...");
@@ -1655,6 +1679,7 @@ async fn handle_replay(args: ReplayArgs) -> Result<()> {
     let result = run_single_simulation(
         &client,
         &args.namespace,
+        args.label_selector.as_deref(),
         args.seed,
         duration,
         warmup,
@@ -2048,6 +2073,7 @@ pub(crate) struct SimulationResult {
 async fn run_single_simulation(
     client: &kube::Client,
     namespace: &str,
+    label_selector: Option<&str>,
     seed: u64,
     duration: std::time::Duration,
     warmup: std::time::Duration,
@@ -2059,7 +2085,12 @@ async fn run_single_simulation(
     let handle = heisensim_timeline::TimelineHandle::new();
 
     // Discover and scrape probes
-    let probes = heisensim_k8s::probe_scraper::scrape_probes(client, namespace).await?;
+    let probes = heisensim_k8s::probe_scraper::scrape_probes_with_selector(
+        client,
+        namespace,
+        label_selector,
+    )
+    .await?;
 
     handle.emit(heisensim_timeline::EventKind::SimulationStarted {
         seed,
@@ -2098,7 +2129,12 @@ async fn run_single_simulation(
             break;
         }
 
-        let live_pods = heisensim_k8s::discovery::discover_pods(client, namespace).await?;
+        let live_pods = if let Some(selector) = label_selector {
+            heisensim_k8s::discovery::discover_pods_by_label_selector(client, namespace, selector)
+                .await?
+        } else {
+            heisensim_k8s::discovery::discover_pods(client, namespace).await?
+        };
         let ready_pods: Vec<_> = live_pods.iter().filter(|p| p.is_ready).collect();
         if ready_pods.is_empty() {
             continue;
@@ -2355,7 +2391,7 @@ async fn handle_explore(args: ExploreArgs) -> Result<i32> {
             handles.push(tokio::spawn(async move {
                 info!(seed = seed, "🔬 Starting seed 0x{:04X}...", seed);
                 let result = run_single_simulation(
-                    &client, &ns, seed, duration, warmup, &faults, method, cgp, &prop_defs,
+                    &client, &ns, None, seed, duration, warmup, &faults, method, cgp, &prop_defs,
                 )
                 .await;
                 info!(seed = seed, "✅ Seed 0x{:04X} complete.", seed);
@@ -2387,6 +2423,7 @@ async fn handle_explore(args: ExploreArgs) -> Result<i32> {
                                 let b_result = run_single_simulation(
                                     &client,
                                     &args.namespace,
+                                    None,
                                     mid,
                                     duration,
                                     warmup,

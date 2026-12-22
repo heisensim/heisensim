@@ -102,8 +102,9 @@ pub async fn discover_pods_by_label_selector(
 /// preview environment and (when service labels are present) the requested services.
 ///
 /// Fails closed: if `service_names` is non-empty and any returned preview pod carries
-/// `divergedev.com/service`, pods whose service label does not match `service_names`
-/// are excluded — returning an empty `Vec` if none match.
+/// `divergedev.com/service`, or when `service_names` is non-empty and pods lack
+/// `divergedev.com/service`, they are excluded — failing closed with an empty
+/// `Vec` so changed-service scoping never broadens silently.
 pub fn filter_diverge_preview_pods(
     pods: Vec<PodInfo>,
     env_name: &str,
@@ -119,14 +120,6 @@ pub fn filter_diverge_preview_pods(
         .collect();
 
     if service_names.is_empty() {
-        return preview_pods;
-    }
-
-    let has_service_label = preview_pods
-        .iter()
-        .any(|pod| pod.labels.contains_key(DIVERGE_SERVICE_LABEL));
-
-    if !has_service_label {
         return preview_pods;
     }
 
@@ -363,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_diverge_preview_pods_without_service_labels_keeps_preview_env_pods() {
+    fn test_filter_diverge_preview_pods_without_service_labels_fails_closed_when_scoped() {
         let pods = vec![
             make_pod(
                 "legacy-preview-pod",
@@ -382,7 +375,13 @@ mod tests {
             make_pod("shell-bff-session-store-0", &[]),
         ];
 
-        let filtered = filter_diverge_preview_pods(pods, "pr-123", &["api".to_string()]);
+        // Scoped to a service: fail closed when pods lack divergedev.com/service.
+        assert!(
+            filter_diverge_preview_pods(pods.clone(), "pr-123", &["api".to_string()]).is_empty()
+        );
+
+        // Unscoped (empty service list): still returns preview pods for the env only.
+        let filtered = filter_diverge_preview_pods(pods, "pr-123", &[]);
         let names: Vec<&str> = filtered.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["legacy-preview-pod"]);
     }
