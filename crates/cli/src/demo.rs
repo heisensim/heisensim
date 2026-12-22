@@ -200,6 +200,7 @@ pub async fn run_demo(keep: bool, seed: Option<u64>, duration: &str) -> Result<i
         );
         let args = super::RunArgs {
             namespace: NAMESPACE.to_string(),
+            label_selector: None,
             duration: duration.to_string(),
             seed: Some(specific_seed),
             config: Some(config_path),
@@ -272,6 +273,7 @@ pub async fn run_demo(keep: bool, seed: Option<u64>, duration: &str) -> Result<i
             // For now, use seed 3 which tends to produce tighter timing
             let replay_args = super::RunArgs {
                 namespace: NAMESPACE.to_string(),
+                label_selector: None,
                 duration: duration.to_string(),
                 seed: Some(3),
                 config: Some(config_path),

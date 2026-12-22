@@ -333,6 +333,10 @@ struct RunArgs {
     #[arg(long, default_value = "default")]
     namespace: String,
 
+    /// Optional Kubernetes pod label selector (e.g. "divergedev.com/environment=mr-123,divergedev.com/role=preview")
+    #[arg(long)]
+    label_selector: Option<String>,
+
     #[arg(long, default_value = "5m")]
     duration: String,
 
@@ -823,6 +827,9 @@ async fn handle_run(
 
     println!("Config Summary:");
     println!("  Namespace: {}", args.namespace);
+    if let Some(ref selector) = args.label_selector {
+        println!("  Label Selector: {}", selector);
+    }
     println!("  Duration: {}", args.duration);
     println!("  Seed: 0x{:04X}", seed);
     println!("  Warmup: {}", args.warmup);
@@ -878,8 +885,21 @@ async fn handle_run(
     info!("Connected to cluster.");
 
     // Discover pods
-    info!("Discovering pods in namespace '{}'...", args.namespace);
-    let pods = heisensim_k8s::discovery::discover_pods(&client, &args.namespace).await?;
+    let pods = if let Some(ref selector) = args.label_selector {
+        info!(
+            "Discovering pods in namespace '{}' matching label selector '{}'...",
+            args.namespace, selector
+        );
+        heisensim_k8s::discovery::discover_pods_by_label_selector(
+            &client,
+            &args.namespace,
+            selector,
+        )
+        .await?
+    } else {
+        info!("Discovering pods in namespace '{}'...", args.namespace);
+        heisensim_k8s::discovery::discover_pods(&client, &args.namespace).await?
+    };
     info!("Found {} pods.", pods.len());
     for pod in &pods {
         info!("  Pod: {} (ready: {})", pod.name, pod.is_ready);
@@ -887,7 +907,12 @@ async fn handle_run(
 
     // Scrape K8s probes
     info!("Scraping probe configs from pod specs...");
-    let probes = heisensim_k8s::probe_scraper::scrape_probes(&client, &args.namespace).await?;
+    let probes = heisensim_k8s::probe_scraper::scrape_probes_with_selector(
+        &client,
+        &args.namespace,
+        args.label_selector.as_deref(),
+    )
+    .await?;
     info!("Discovered {} probes:", probes.len());
     for p in &probes {
         info!("  - {}", p.name());
@@ -1055,7 +1080,16 @@ async fn handle_run(
         }
 
         // Pick a random pod to target
-        let live_pods = heisensim_k8s::discovery::discover_pods(&client, &args.namespace).await?;
+        let live_pods = if let Some(ref selector) = args.label_selector {
+            heisensim_k8s::discovery::discover_pods_by_label_selector(
+                &client,
+                &args.namespace,
+                selector,
+            )
+            .await?
+        } else {
+            heisensim_k8s::discovery::discover_pods(&client, &args.namespace).await?
+        };
         let ready_pods: Vec<_> = live_pods.iter().filter(|p| p.is_ready).collect();
         if ready_pods.is_empty() {
             warn!("No ready pods to target, skipping fault.");
@@ -2971,8 +3005,8 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
     // 5. Resolve context
     let ctx = client.resolve_context(&env);
 
-    // 6. Validate namespace fencing
-    fencing::validate_namespace(&ctx.namespace)?;
+    // 6. Validate namespace fencing against the workload namespace where faults will run
+    fencing::validate_namespace(&ctx.workload_namespace)?;
 
     // 7. Determine target services (blast-radius default vs --all-services)
     let target_services = if args.all_services {
@@ -2988,9 +3022,13 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
         &ctx.services
     };
 
+    let preview_selector = heisensim_k8s::discovery::diverge_preview_label_selector(&args.env_name);
+
     info!(
         env = args.env_name.as_str(),
-        namespace = ctx.namespace.as_str(),
+        env_namespace = ctx.namespace.as_str(),
+        workload_namespace = ctx.workload_namespace.as_str(),
+        selector = preview_selector.as_str(),
         header = format!("{}: {}", ctx.header_key, ctx.header_value).as_str(),
         services = ?target_services,
         url = ctx.url.as_deref().unwrap_or("(none)"),
@@ -3025,15 +3063,18 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
         .context("Failed to connect to Kubernetes. Is a cluster running?")?;
     info!("Connected to cluster.");
 
-    // 10. Discover pods — filtered by target services (blast-radius targeting)
+    // 10. Discover pods — strictly fenced to Diverge preview pods for this environment
     info!(
-        namespace = ctx.namespace.as_str(),
+        env_namespace = ctx.namespace.as_str(),
+        workload_namespace = ctx.workload_namespace.as_str(),
+        selector = preview_selector.as_str(),
         services = ?target_services,
-        "Discovering pods for target services..."
+        "Discovering Diverge preview pods for target services..."
     );
-    let pods = heisensim_k8s::discovery::discover_pods_for_services(
+    let pods = heisensim_k8s::discovery::discover_diverge_preview_pods(
         &k8s_client,
-        &ctx.namespace,
+        &ctx.workload_namespace,
+        &args.env_name,
         target_services,
     )
     .await?;
@@ -3047,10 +3088,14 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
         return if args.soft_fail { Ok(0) } else { Ok(1) };
     }
 
-    // 11. Scrape probes and inject Diverge routing headers
-    info!("Scraping probe configs from pod specs...");
-    let raw_probes =
-        heisensim_k8s::probe_scraper::scrape_probes(&k8s_client, &ctx.namespace).await?;
+    // 11. Scrape probes (strictly scoped to preview selector) and inject Diverge routing headers
+    info!("Scraping probe configs from preview pod specs...");
+    let raw_probes = heisensim_k8s::probe_scraper::scrape_probes_with_selector(
+        &k8s_client,
+        &ctx.workload_namespace,
+        Some(&preview_selector),
+    )
+    .await?;
 
     let routing_headers = {
         let mut h = std::collections::HashMap::new();
@@ -3192,10 +3237,11 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
             break;
         }
 
-        // Re-discover live pods for target services
-        let live_pods = heisensim_k8s::discovery::discover_pods_for_services(
+        // Re-discover strictly fenced Diverge preview pods for target services
+        let live_pods = heisensim_k8s::discovery::discover_diverge_preview_pods(
             &k8s_client,
-            &ctx.namespace,
+            &ctx.workload_namespace,
+            &args.env_name,
             target_services,
         )
         .await?;
@@ -3217,7 +3263,13 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                 let delay: u32 = rng.random_range(200..700);
                 let jitter: u32 = rng.random_range(50..150);
                 match fault_op
-                    .inject_network_latency(&ctx.namespace, &target.name, delay, jitter, 15.0)
+                    .inject_network_latency(
+                        &ctx.workload_namespace,
+                        &target.name,
+                        delay,
+                        jitter,
+                        15.0,
+                    )
                     .await
                 {
                     Ok(id) => {
@@ -3225,14 +3277,14 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                         let fault = heisensim_k8s::ActiveFault {
                             fault_id: id,
                             kind: heisensim_k8s::ActiveFaultKind::NetworkLatency,
-                            namespace: ctx.namespace.clone(),
+                            namespace: ctx.workload_namespace.clone(),
                             pod_name: target.name.clone(),
                             injected_at: std::time::Instant::now(),
                         };
                         tracker.track(fault).await;
                         let t = tracker.clone();
                         let fo = fault_op.clone();
-                        let ns = ctx.namespace.clone();
+                        let ns = ctx.workload_namespace.clone();
                         let pn = target.name.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -3256,7 +3308,7 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                 if let Some(other) = other_pods.first() {
                     let other_ip = other.pod_ip.as_deref().unwrap_or("10.0.0.1");
                     match fault_op
-                        .inject_partition(&ctx.namespace, &target.name, other_ip, 20.0)
+                        .inject_partition(&ctx.workload_namespace, &target.name, other_ip, 20.0)
                         .await
                     {
                         Ok(id) => {
@@ -3266,14 +3318,14 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                                 kind: heisensim_k8s::ActiveFaultKind::Partition {
                                     target_ip: other_ip.to_string(),
                                 },
-                                namespace: ctx.namespace.clone(),
+                                namespace: ctx.workload_namespace.clone(),
                                 pod_name: target.name.clone(),
                                 injected_at: std::time::Instant::now(),
                             };
                             tracker.track(fault).await;
                             let t = tracker.clone();
                             let fo = fault_op.clone();
-                            let ns = ctx.namespace.clone();
+                            let ns = ctx.workload_namespace.clone();
                             let pn = target.name.clone();
                             let ip = other_ip.to_string();
                             tokio::spawn(async move {
@@ -3295,7 +3347,7 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
             "dns" => {
                 info!("🌐 Injecting DNS blackhole on {}", target.name);
                 match fault_op
-                    .inject_dns_failure(&ctx.namespace, &target.name, 15.0)
+                    .inject_dns_failure(&ctx.workload_namespace, &target.name, 15.0)
                     .await
                 {
                     Ok(id) => {
@@ -3303,14 +3355,14 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                         let fault = heisensim_k8s::ActiveFault {
                             fault_id: id,
                             kind: heisensim_k8s::ActiveFaultKind::DnsFailure,
-                            namespace: ctx.namespace.clone(),
+                            namespace: ctx.workload_namespace.clone(),
                             pod_name: target.name.clone(),
                             injected_at: std::time::Instant::now(),
                         };
                         tracker.track(fault).await;
                         let t = tracker.clone();
                         let fo = fault_op.clone();
-                        let ns = ctx.namespace.clone();
+                        let ns = ctx.workload_namespace.clone();
                         let pn = target.name.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -3404,6 +3456,7 @@ async fn handle_diverge_run(args: DivergeRunArgs) -> Result<i32> {
                 "seed": seed,
                 "environment": args.env_name,
                 "namespace": ctx.namespace,
+                "workload_namespace": ctx.workload_namespace,
                 "header": format!("{}: {}", ctx.header_key, ctx.header_value),
                 "target_services": target_services,
                 "duration_secs": duration.as_secs_f64(),

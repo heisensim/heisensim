@@ -21,8 +21,10 @@ pub struct DivergeContext {
     pub services: Vec<String>,
     /// Changed services (for blast-radius targeting)
     pub changed_services: Vec<String>,
-    /// Kubernetes namespace
+    /// Kubernetes namespace of the Diverge Environment resource
     pub namespace: String,
+    /// Kubernetes namespace where preview workload pods run
+    pub workload_namespace: String,
     /// External URL of the preview environment
     pub url: Option<String>,
 }
@@ -208,7 +210,55 @@ impl DivergeClient {
             services: env.status.services.clone(),
             changed_services: env.changed_services().to_vec(),
             namespace: env.namespace.clone(),
+            workload_namespace: env.workload_namespace().to_string(),
             url: env.url().map(|s| s.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{EnvironmentServiceConfig, EnvironmentSpec};
+
+    fn make_env(namespace: &str, service_config: Option<EnvironmentServiceConfig>) -> Environment {
+        Environment {
+            name: "pr-123".to_string(),
+            namespace: namespace.to_string(),
+            labels: Default::default(),
+            annotations: Default::default(),
+            spec: EnvironmentSpec {
+                source: Default::default(),
+                deploy: Default::default(),
+                routing: Default::default(),
+                service_config,
+            },
+            status: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_resolve_context_standard_namespace() {
+        let client = DivergeClient::new("http://localhost:8080", Some("tok".to_string()));
+        let env = make_env("diverge-pr-123", None);
+        let ctx = client.resolve_context(&env);
+        assert_eq!(ctx.namespace, "diverge-pr-123");
+        assert_eq!(ctx.workload_namespace, "diverge-pr-123");
+    }
+
+    #[test]
+    fn test_resolve_context_clone_baseline_workload_namespace() {
+        let client = DivergeClient::new("http://localhost:8080", Some("tok".to_string()));
+        let env = make_env(
+            "diverge-system",
+            Some(EnvironmentServiceConfig {
+                namespace: "azra-staging".to_string(),
+                service_name: "api".to_string(),
+                clone_baseline: true,
+            }),
+        );
+        let ctx = client.resolve_context(&env);
+        assert_eq!(ctx.namespace, "diverge-system");
+        assert_eq!(ctx.workload_namespace, "azra-staging");
     }
 }
