@@ -45,6 +45,19 @@ pub struct EnvironmentSpec {
     pub deploy: EnvironmentDeploy,
     #[serde(default)]
     pub routing: EnvironmentRouting,
+    #[serde(default)]
+    pub service_config: Option<EnvironmentServiceConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentServiceConfig {
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub service_name: String,
+    #[serde(default)]
+    pub clone_baseline: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,5 +151,85 @@ impl Environment {
     /// Get the list of changed services
     pub fn changed_services(&self) -> &[String] {
         &self.spec.deploy.changed_services
+    }
+
+    /// Get the Kubernetes namespace where preview workload pods run.
+    ///
+    /// Returns `spec.serviceConfig.namespace` when `cloneBaseline` is true and
+    /// the namespace is non-empty; otherwise falls back to `self.namespace`.
+    pub fn workload_namespace(&self) -> &str {
+        if let Some(sc) = &self.spec.service_config {
+            let ns = sc.namespace.trim();
+            if sc.clone_baseline && !ns.is_empty() {
+                return ns;
+            }
+        }
+        &self.namespace
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_workload_namespace_standard_environment() {
+        let json = r#"{
+            "name": "pr-123",
+            "namespace": "diverge-pr-123",
+            "spec": {}
+        }"#;
+        let env: Environment = serde_json::from_str(json).unwrap();
+        assert_eq!(env.namespace, "diverge-pr-123");
+        assert_eq!(env.workload_namespace(), "diverge-pr-123");
+    }
+
+    #[test]
+    fn test_workload_namespace_clone_baseline_true() {
+        let json = r#"{
+            "name": "pr-123",
+            "namespace": "diverge-system",
+            "spec": {
+                "serviceConfig": {
+                    "namespace": "azra-staging",
+                    "serviceName": "api",
+                    "cloneBaseline": true
+                }
+            }
+        }"#;
+        let env: Environment = serde_json::from_str(json).unwrap();
+        assert_eq!(env.namespace, "diverge-system");
+        assert_eq!(env.workload_namespace(), "azra-staging");
+    }
+
+    #[test]
+    fn test_workload_namespace_clone_baseline_false_or_empty() {
+        let json_false = r#"{
+            "name": "pr-123",
+            "namespace": "diverge-pr-123",
+            "spec": {
+                "serviceConfig": {
+                    "namespace": "azra-staging",
+                    "serviceName": "api",
+                    "cloneBaseline": false
+                }
+            }
+        }"#;
+        let env_false: Environment = serde_json::from_str(json_false).unwrap();
+        assert_eq!(env_false.workload_namespace(), "diverge-pr-123");
+
+        let json_empty = r#"{
+            "name": "pr-123",
+            "namespace": "diverge-pr-123",
+            "spec": {
+                "serviceConfig": {
+                    "namespace": "   ",
+                    "serviceName": "api",
+                    "cloneBaseline": true
+                }
+            }
+        }"#;
+        let env_empty: Environment = serde_json::from_str(json_empty).unwrap();
+        assert_eq!(env_empty.workload_namespace(), "diverge-pr-123");
     }
 }

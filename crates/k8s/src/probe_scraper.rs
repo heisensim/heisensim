@@ -8,11 +8,22 @@ use kube::{Api, Client, api::ListParams};
 /// Scrape Kubernetes readiness and liveness probes from all pods in a namespace,
 /// converting them into heisensim `ProbeConfig` entries.
 pub async fn scrape_probes(client: &Client, namespace: &str) -> Result<Vec<ProbeConfig>> {
+    scrape_probes_with_selector(client, namespace, None).await
+}
+
+/// Scrape Kubernetes readiness and liveness probes from pods in a namespace,
+/// optionally restricted by a Kubernetes label selector.
+pub async fn scrape_probes_with_selector(
+    client: &Client,
+    namespace: &str,
+    label_selector: Option<&str>,
+) -> Result<Vec<ProbeConfig>> {
     let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let pods = api
-        .list(&ListParams::default())
-        .await
-        .context("Failed to list pods")?;
+    let params = match label_selector {
+        Some(selector) => ListParams::default().labels(selector),
+        None => ListParams::default(),
+    };
+    let pods = api.list(&params).await.context("Failed to list pods")?;
 
     let mut configs = Vec::new();
 
